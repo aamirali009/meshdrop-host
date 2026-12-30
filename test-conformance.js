@@ -339,6 +339,8 @@ async function partD() {
   fs.mkdirSync(path.join(scratch, 'Bravo'))
   fs.mkdirSync(path.join(scratch, 'charlie'))
   fs.writeFileSync(path.join(scratch, 'zeta.txt'), 'x')
+  // Media used by the ?files=1 assertions below (size must survive the round trip).
+  fs.writeFileSync(path.join(scratch, 'movie.mp4'), Buffer.alloc(2048, 7))
   fs.mkdirSync(path.join(scratch, '.hidden'))
   const spawnHost = (store, dl, basePort) =>
     spawn(process.execPath, [INDEX_JS, '--storage', store, '--downloads', dl, '--port', String(basePort)], {
@@ -506,6 +508,26 @@ async function partD() {
     check('D: /fs/list subdirs → case-insensitive sort, no files/hidden dirs',
       sub.status === 200 && JSON.stringify(subNames) === JSON.stringify(['alpha', 'Bravo', 'charlie']),
       `http ${sub.status} ${JSON.stringify(subNames)}`)
+
+    // ?files=1 is what the media pickers use: dirs first, then matching files
+    // with their sizes — the extension filter must exclude zeta.txt.
+    const withFiles = await rawRequest(A.port, A.token, 'GET',
+      `/fs/list?path=${encodeURIComponent(scratch)}&files=1&ext=mp4,mkv`)
+    const wfBody = JSON.parse(withFiles.body.toString())
+    const wfNames = (wfBody.entries || []).map((e) => e.name)
+    const wfMovie = (wfBody.entries || []).find((e) => e.name === 'movie.mp4')
+    check('D: /fs/list ?files=1 → dirs first, then extension-matched files with sizes',
+      withFiles.status === 200 &&
+      JSON.stringify(wfNames) === JSON.stringify(['alpha', 'Bravo', 'charlie', 'movie.mp4']) &&
+      wfMovie && wfMovie.kind === 'file' && wfMovie.size === 2048 &&
+      path.isAbsolute(wfMovie.path),
+      `http ${withFiles.status} ${JSON.stringify(wfNames)} size ${wfMovie && wfMovie.size}`)
+
+    // Without ?files=1 the same directory stays directories-only, so the Sync
+    // wizard's folder picker never sees files.
+    check('D: /fs/list without files → still directories only',
+      !subNames.includes('movie.mp4') && !subNames.includes('zeta.txt'),
+      JSON.stringify(subNames))
 
     // Staging drive on B (fresh store, p2p-temp never materialized) still
     // browses as an empty drive at the absolute path /fs/drives returned.

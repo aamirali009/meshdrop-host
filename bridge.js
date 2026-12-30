@@ -7,9 +7,11 @@
 //
 //   POST /import?name=<filename>&size=<bytes>
 //       Streams the raw request body into <storageDir>/p2p-temp/import--<name>
-//       (cap: maxImportBytes, default 500MB) and returns
-//       { path, filename, fileSize } so the caller can immediately
-//       files.createCode the staged file.
+//       and returns { path, filename, fileSize } so the caller can immediately
+//       files.createCode the staged file. Uncapped by default (maxImportBytes
+//       0 = unlimited) — 4K media routinely exceeds any fixed ceiling, and a
+//       browser page only ever reaches this host on loopback, so an import is
+//       always a file that already exists on this machine.
 //   GET  /files/download?id=<transferId|historyId>
 //       Streams a COMPLETED receive (resolved strictly through the transfers
 //       and history bees) as an attachment, with single-range 206 support.
@@ -38,7 +40,8 @@ const fs = require('fs')
 const fsp = fs.promises
 const path = require('path')
 
-const DEFAULT_MAX_IMPORT_BYTES = 500 * 1024 * 1024
+// 0 = no cap. An operator who wants a ceiling passes --maxImportBytes <n>.
+const DEFAULT_MAX_IMPORT_BYTES = 0
 const IMPORT_PREFIX = 'import--'
 // The engine's staging area — where drop-share cores and imports land.
 const FS_ROOT_DIR = 'p2p-temp'
@@ -103,8 +106,9 @@ async function handleImport(ctx, req, res, url) {
   await fsp.mkdir(root, { recursive: true })
   const name = sanitizeName(url.searchParams.get('name'))
   const declaredSize = Number(url.searchParams.get('size'))
-  const maxBytes = ctx.maxImportBytes || DEFAULT_MAX_IMPORT_BYTES
-  if (Number.isFinite(declaredSize) && declaredSize > 0 && declaredSize > maxBytes) {
+  const maxBytes = Number.isFinite(ctx.maxImportBytes) ? ctx.maxImportBytes : DEFAULT_MAX_IMPORT_BYTES
+  const capped = maxBytes > 0
+  if (capped && Number.isFinite(declaredSize) && declaredSize > 0 && declaredSize > maxBytes) {
     req.resume()
     return json(res, 413, { error: `import exceeds ${maxBytes} byte limit` })
   }
@@ -119,7 +123,7 @@ async function handleImport(ctx, req, res, url) {
       const out = fs.createWriteStream(finalPath, { flags: 'wx' })
       req.on('data', (chunk) => {
         written += chunk.length
-        if (!rejected && written > maxBytes) {
+        if (!rejected && capped && written > maxBytes) {
           rejected = true
           out.destroy()
         } else if (!rejected) {
@@ -139,6 +143,13 @@ async function handleImport(ctx, req, res, url) {
       return json(res, 413, { error: `import exceeds ${maxBytes} byte limit` })
     }
     return json(res, 400, { error: 'import failed: ' + err.message })
+  }
+  // A breach found mid-stream stops writing without raising an error, so the
+  // catch above never runs. Report it here — otherwise a truncated file is
+  // staged under a 201 whose fileSize counts the bytes we refused to write.
+  if (rejected) {
+    await fsp.unlink(finalPath).catch(() => {})
+    return json(res, 413, { error: `import exceeds ${maxBytes} byte limit` })
   }
   if (written === 0) {
     // Keep the zero-byte guard consistent with drop shares: empty files are
@@ -245,10 +256,13 @@ async function handleFsDrives(ctx, req, res, url) {
   json(res, 200, { drives })
 }
 
-// path is an ABSOLUTE directory path. Only DIRECT subdirectory names are
-// returned (files are addressed by id through /files/download, never by
-// browsing) — the Sync wizard's folder picker can walk the real filesystem
-// without exposing file contents, sizes, or mtimes.
+// path is an ABSOLUTE directory path. Direct subdirectory names are always
+// returned; `?files=1` additionally returns direct file names with their byte
+// sizes (optionally narrowed by `ext=mp4,mkv,...`). File CONTENTS are never
+// exposed here — a chosen file is read by the engine through its absolute
+// path, exactly as transfers.start already does for any token-holder.
+// The Sync wizard's folder picker omits `files`, so it keeps seeing
+// directories only.
 async function handleFsList(ctx, req, res, url) {
   const given = (url.searchParams.get('path') || '').trim()
   if (!given) return json(res, 400, { error: 'missing path' })
@@ -276,10 +290,29 @@ async function handleFsList(ctx, req, res, url) {
   if (!stat.isDirectory()) return json(res, 400, { error: 'not a directory' })
 
   const dirents = await fsp.readdir(target, { withFileTypes: true })
+  const byName = (a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())
+  // Directories first, then (when requested) files — the shape a picker wants.
   const entries = dirents
     .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
-    .map((d) => ({ name: d.name, path: path.join(target, d.name) }))
-    .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+    .map((d) => ({ name: d.name, path: path.join(target, d.name), kind: 'dir' }))
+    .sort(byName)
+
+  if (url.searchParams.get('files') === '1') {
+    const wanted = (url.searchParams.get('ext') || '')
+      .split(',')
+      .map((e) => e.trim().toLowerCase().replace(/^\./, ''))
+      .filter(Boolean)
+    const allow = wanted.length ? new Set(wanted.map((e) => '.' + e)) : null
+    const files = []
+    for (const d of dirents) {
+      if (!d.isFile() || d.name.startsWith('.')) continue
+      if (allow && !allow.has(path.extname(d.name).toLowerCase())) continue
+      const st = await fsp.stat(path.join(target, d.name)).catch(() => null)
+      if (st && st.isFile()) files.push({ name: d.name, path: path.join(target, d.name), kind: 'file', size: st.size })
+    }
+    entries.push(...files.sort(byName))
+  }
+
   json(res, 200, { path: target, entries })
 }
 
